@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import threading
 import urllib.error
 import urllib.request
-import xml.etree.ElementTree as ET
+from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -13,6 +15,12 @@ REGION = os.environ.get("AZURE_SPEECH_REGION", "").strip()
 VOICE = os.environ.get("AZURE_SPEECH_VOICE", "").strip()
 MAX_CHARS = 5000
 SUPPORTED_FORMATS = {"mp3", "opus", "wav", "pcm"}
+CACHE_MAX_BYTES = int(os.environ.get("CACHE_MAX_BYTES", str(50 * 1024 * 1024)))
+CACHE_MAX_ITEMS = int(os.environ.get("CACHE_MAX_ITEMS", "500"))
+
+_cache: OrderedDict[str, tuple[bytes, str]] = OrderedDict()
+_cache_bytes = 0
+_cache_lock = threading.Lock()
 
 
 def output_format(requested: str | None) -> str:
@@ -48,6 +56,34 @@ def bearer_key(headers: Any) -> str:
     return value[7:].strip() if value.lower().startswith("bearer ") else ""
 
 
+def cache_key(text: str, voice: str, fmt: str) -> str:
+    raw = json.dumps({"region": REGION, "voice": voice, "format": fmt, "text": text}, sort_keys=True).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def cache_get(key: str) -> tuple[bytes, str] | None:
+    with _cache_lock:
+        item = _cache.get(key)
+        if item is not None:
+            _cache.move_to_end(key)
+        return item
+
+
+def cache_put(key: str, data: bytes, content_type: str) -> None:
+    global _cache_bytes
+    if len(data) > CACHE_MAX_BYTES or CACHE_MAX_ITEMS <= 0:
+        return
+    with _cache_lock:
+        old = _cache.pop(key, None)
+        if old is not None:
+            _cache_bytes -= len(old[0])
+        _cache[key] = (data, content_type)
+        _cache_bytes += len(data)
+        while len(_cache) > CACHE_MAX_ITEMS or _cache_bytes > CACHE_MAX_BYTES:
+            _, evicted = _cache.popitem(last=False)
+            _cache_bytes -= len(evicted[0])
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "AzureTTSProxy/1.0"
 
@@ -61,6 +97,15 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def send_audio(self, data: bytes, content_type: str, cache_status: str) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "private, max-age=31536000, immutable")
+        self.send_header("X-Cache", cache_status)
+        self.end_headers()
+        self.wfile.write(data)
 
     def do_GET(self) -> None:
         if self.path in {"/healthz", "/health"}:
@@ -101,6 +146,11 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError as exc:
             self.send_json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
             return
+        key = cache_key(text, voice, fmt)
+        cached = cache_get(key)
+        if cached is not None:
+            self.send_audio(cached[0], cached[1], "HIT")
+            return
         body = ssml(text, voice).encode("utf-8")
         url = f"https://{REGION}.tts.speech.microsoft.com/cognitiveservices/v1"
         req = urllib.request.Request(url, data=body, method="POST", headers={
@@ -121,11 +171,8 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:
             self.send_json(502, {"error": {"message": f"could not reach Azure Speech: {exc}", "type": "upstream_error"}})
             return
-        self.send_response(200)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        cache_put(key, data, content_type)
+        self.send_audio(data, content_type, "MISS")
 
 
 if __name__ == "__main__":

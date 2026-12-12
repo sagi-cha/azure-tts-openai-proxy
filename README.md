@@ -2,6 +2,8 @@
 
 OpenAI-compatible Azure Speech TTS proxy for OvertChat. It accepts `POST /v1/audio/speech`, uses the incoming bearer token as the Azure Speech key, and sends SSML directly to the region configured by environment variable.
 
+Synthesized audio is cached in memory by region + voice + format + text. Repeated requests return the cached audio with `X-Cache: HIT` and do not call Azure again. Cache size is bounded by `CACHE_MAX_BYTES` (default 50 MiB) and `CACHE_MAX_ITEMS` (default 500); restarted containers start with an empty cache.
+
 ## OvertChat service
 
 Replace the `unspeech` service with:
